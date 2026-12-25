@@ -1,0 +1,10 @@
+A/B-тест в production. Настройки ConfigMap: MODEL_URI=nn-v1, MODEL_URI_B=nn-v1-int8, AB_PERCENT=20.
+
+1. 200 разных client_id, POST /predict изнутри пода API:
+{'nn-v1': 158, 'nn-v1-int8': 42}
+
+2. Клиенты тестовой выборки с известным исходом (loadtest/simulate_traffic.py), отчёт drift-monitor:
+'performance_by_version': {
+  'nn-v1':      {'rows': 4013, 'roc_auc': 0.779071673318161,  'default_rate': 0.2200348866184899},
+  'nn-v1-int8': {'rows': 987,  'roc_auc': 0.7770781000228362, 'default_rate': 0.23505572441742653}
+}

@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: credit-scoring-config
+data:
+  LOG_LEVEL: INFO
+  METRICS_PORT: "9090"
+  ORT_THREADS: "1"
+  REDIS_URL: redis://redis:6379/0
+  CACHE_TTL_SECONDS: "3600"
+  PREDICTION_STREAM: predictions
+  S3_ENDPOINT_URL: https://hb.ru-msk.vkcloud-storage.ru
+  # Пустой MODEL_URI: модель из образа. s3://bucket/версия подменяет модель без пересборки
+  MODEL_URI: ""
+  MODEL_VERSION: baked
+  # A/B-тест: клиенты из группы (AB_CLIENT_IDS через запятую или AB_PERCENT процентов по хешу client_id) получают модель MODEL_URI_B
+  MODEL_URI_B: ""
+  MODEL_VERSION_B: ""
+  AB_CLIENT_IDS: ""
+  AB_PERCENT: "0"

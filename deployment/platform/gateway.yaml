@@ -1,0 +1,24 @@
+# Общий вход в кластер через балансировщик istio-ingressgateway; маршруты задают VirtualService и Ingress приложений
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: public-gateway
+  namespace: istio-ingress
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "*"
+---
+# Класс для Kubernetes Ingress: объекты с ingressClassName istio обслуживает istio-ingressgateway
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: istio
+spec:
+  controller: istio.io/ingress-controller

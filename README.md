@@ -1,152 +1,145 @@
-# PD-модель дефолта по кредитным картам
+# Кредитный скоринг: промышленное развёртывание с MLOps-циклом
 
-Пайплайн разработки, проверки, развёртывания и мониторинга модели, которая предсказывает вероятность дефолта клиента в следующем месяце. Данные — Default of Credit Card Clients Dataset (UCI, Kaggle), 30000 клиентов банка на Тайване.
+Итоговый проект (сессионное задание) по дисциплине "Автоматизация процессов доставки и развертывания моделей машинного обучения". Основа — итоговый проект по дисциплине "Автоматизация процессов разработки и тестирования моделей машинного обучения": PD-модель дефолта по кредитным картам (данные UCI Default of Credit Card Clients, 30000 клиентов). Новая модель — нейросеть в ONNX, сервис работает в Managed Kubernetes VK Cloud, инфраструктура описана в Terraform, выкатка идёт через GitHub Actions, Istio и Flagger, мониторинг на Prometheus, Grafana и Loki, дрифт считает Evidently, переобучение запускает Airflow.
+
+Как устроена система: [docs/architecture.md](docs/architecture.md). Реакция на алерты: [docs/runbook.md](docs/runbook.md).
 
 ## Структура
 
 ```text
-credit-scoring-model/
-├── data/
-│   ├── raw/                       # исходный CSV, версионируется DVC
-│   ├── processed/                 # train.csv и test.csv, выход стадии prepare
-│   └── expectations/              # набор правил Great Expectations в JSON
-├── models/                        # обученная модель, выход стадии train
-├── notebooks/
-│   ├── EDA_Кочкин.ipynb           # разведочный анализ, обоснование очистки, признаков и правил валидации
-│   └── Эксперименты_Кочкин.ipynb  # анализ запусков MLflow и проверка лучшей модели
-├── reports/                       # ROC-кривая, скриншот MLflow, отчёт о дрифте
-├── scripts/docker_run.sh          # сборка и запуск Docker-образа, тестовый запрос
+credit-scoring-mlops/
+├── .github/workflows/             # build-and-test, deploy-staging, deploy-production, canary-release, rollback, mirror-images
+├── airflow/dags/                  # DAG переобучения и DAG запуска по дрифту
+├── data/                          # исходные данные под DVC, выборки train и test, набор Great Expectations (первая часть курса про разработку и тестирование)
+├── deployment/
+│   ├── docker/                    # многостадийные Dockerfile: backend, frontend, trainer, drift, mlflow
+│   ├── kubernetes/                # kustomize: base и overlays staging, production
+│   ├── mlops/                     # MLflow и Airflow в кластере k8s
+│   ├── monitoring/dashboards/     # дашборды Grafana
+│   ├── platform/                  # Istio, Flagger, gateway, права CI
+│   └── seldon/                    # Seldon Core: operator и SeldonDeployment
+├── docs/                          # архитектура, runbook
+├── infrastructure/                # Terraform: modules (network, kubernetes, storage, monitoring), environments (staging, production)
+├── loadtest/                      # Locust, генератор трафика с дрифтом
+├── models/                        # нейросеть: nn/model.pt, nn/model.onnx, nn/model.int8.onnx, nn/model.pruned.onnx;
+│                                  # модели sklearn: credit_default_model.pkl (первая часть курса про разработку и тестирование)
+├── notebooks/                     # EDA и эксперименты (первая часть курса про разработку и тестирование)
+├── reports/                       # бенчмарки, нагрузочный тест, логи демонстраций (reports/demo)
+├── scripts/                       # deploy.sh, wait_canary.sh, smoke_test.sh, check_alerts.sh
 ├── src/
-│   ├── data/                      # make_dataset.py (загрузка, очистка, разбиение), validation.py (Great Expectations)
-│   ├── features/                  # build_features.py (агрегаты истории платежей, группы возраста)
-│   ├── models/                    # pipeline.py, train.py (подбор гиперпараметров, MLflow), metrics.py, predict.py
-│   ├── api/                       # app.py (FastAPI)
-│   └── monitoring/                # drift.py (PSI)
-├── tests/                         # тесты pytest
-├── .github/workflows/ci-cd.yml
-├── Dockerfile
-├── dvc.yaml, dvc.lock, params.yaml
-├── metrics.json                   # метрики лучшей модели, выход стадии train
-└── requirements.txt, requirements-dev.txt, pyproject.toml, .flake8
+│   ├── api/                       # FastAPI: app.py, seldon_app.py (протокол Seldon), model_store.py, prediction_log.py (Redis)
+│   ├── data/, features/           # загрузка, очистка, валидация Great Expectations, признаки (первая часть курса про разработку и тестирование)
+│   ├── models/                    # нейросеть, ONNX, оптимизация, бенчмарк: nn.py, train_nn.py, onnx_conversion.py, optimize.py, benchmark.py;
+│   │                              # модели sklearn: train.py, pipeline.py, predict.py, metrics.py (первая часть курса про разработку и тестирование)
+│   ├── monitoring/                # evidently_drift.py — data drift, concept drift, качество по версиям;
+│   │                              # drift.py — PSI (первая часть курса про разработку и тестирование)
+│   └── pipelines/retrain.py       # переобучение и сравнение с production-моделью
+├── tests/                         # pytest: API, нейросеть и ONNX, признаки, данные, валидация, метрики, PSI
+└── dvc.yaml, params.yaml          # стадии prepare, train, train_nn, convert_onnx, optimize
 ```
 
-## Установка
+## Этап 1. Модель для продакшена
 
-Используем версию Python >=3.12,<3.15 -- на последних версиях не ставится great_expectations.
+На этом этапе модель готовится к работе в сервисе и выбирается железо для неё. Подробный отчёт лежит в [reports/performance.md](reports/performance.md).
+
+Вместо моделей sklearn из первой части курса обучается небольшая нейросеть на PyTorch с двумя скрытыми слоями (src/models/nn.py). Вся предобработка встроена в саму модель, поэтому сервис передаёт ей 23 признака клиента как есть. ROC-AUC на тестовой выборке 0.7745.
+
+Для сервиса модель переводится в формат ONNX (src/models/onnx_conversion.py). Скрипт сравнивает прогнозы ONNX и PyTorch на тестовой выборке и останавливает сборку, если они расходятся. У нашей модели прогнозы совпали.
+
+Затем модель ускоряется (src/models/optimize.py). Перевод весов в int8 вдвое уменьшает модель и ускоряет обработку пакета запросов на 22%, а ROC-AUC теряет всего 0.0014. Эта версия потом участвует в A/B-тесте. Обнуление половины весов (pruning) ничего не дало, потому что ONNX Runtime всё равно перемножает полные матрицы.
+
+Для выбора железа модель и API замерялись в разных конфигурациях. ONNX Runtime отвечает на одиночный запрос в 5 раз быстрее PyTorch. Видеокарта для такой маленькой модели медленнее процессора, потому что перенос данных на карту занимает больше времени, чем сам расчёт. API на одном ядре выдерживает 754 запроса в секунду, на двух 1362, на четырёх 2213. Поэтому в кластере используются обычные узлы без GPU, а при росте нагрузки добавляются поды с одним ядром.
+
+Проверка в облаке шла 20 минут при 400 одновременных пользователях. Кластер сам увеличил число подов с 2 до 8 и добавил узлы, к концу теста API обрабатывал около 2200 запросов в секунду. Из 2.2 млн запросов ни один не завершился ошибкой, 95% ответов пришли быстрее чем за 430 мс.
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+dvc repro                                # данные, модели sklearn (первая часть курса про разработку и тестирование), нейросеть, ONNX, оптимизация
+python -m src.models.benchmark           # reports/benchmark.md
+./loadtest/run_local.sh 2                # нагрузочный тест образа backend с лимитом 2 CPU
+DURATION=20m HOST_HEADER=api.<LB>.nip.io ./loadtest/run_cluster.sh   # нагрузочный тест production в кластере, 20 минут
 ```
 
-Исходный файл UCI_Credit_Card.csv с Kaggle лежит в публичном S3-бакете, DVC скачивает его по URL из data/raw/UCI_Credit_Card.csv.dvc:
+## Этап 2. Инфраструктура как код
+
+Инфраструктура описана в Terraform (infrastructure/), что и зачем она создаёт, рассказано в [docs/architecture.md](docs/architecture.md#инфраструктура).
 
 ```bash
-dvc update data/raw/UCI_Credit_Card.csv.dvc
+./infrastructure/scripts/tf.sh production init
+./infrastructure/scripts/tf.sh production apply
 ```
 
-## Запуск пайплайна
+tf.sh берёт логин VK Cloud, токен Telegram-бота и ключи S3 для state из ~/.config/vkcs/credit-scoring.env.
+
+## Этап 3. Контейнеры и Kubernetes
+
+Каждый компонент системы собирается в свой образ: API, frontend, обучение, мониторинг дрифта и MLflow (deployment/docker). Сборка многостадийная. Зависимости и модель готовятся в отдельных стадиях, а в итоговый образ копируется только то, что нужно для работы. Модель нужной версии сборка забирает из S3 через DVC, поэтому образ всегда собран с известной версией модели.
+
+В кластере API работает как Deployment (deployment/kubernetes). Новая версия заменяет старую постепенно (rolling update), и сервис при этом не прерывается. Настройки, например какую модель загружать и каким клиентам отдавать модель B, лежат в ConfigMap, а ключи S3 в Secret, поэтому их можно менять без пересборки образа. Снаружи запросы приходят через Ingress и шлюз Istio на Service API. Как приложение устроено в кластере, рассказано в [docs/architecture.md](docs/architecture.md#приложение).
+
+## Этап 4. CI/CD
+
+Каждое изменение идёт в production одним путём (.github/workflows). Сначала build-and-test проверяет код, данные и уязвимости и собирает образы. Затем deploy-staging выкатывает новую версию в staging способом blue-green и прогоняет smoke-тесты. После ручного подтверждения deploy-production выкатывает ту же версию в production через canary. Если метрики новой версии ухудшились, Flagger сам возвращает трафик на прежнюю версию, а через 5 минут после выкатки CI проверяет, что нет критических алертов. Ещё два workflow выкатывают новую модель без пересборки образа (canary-release) и откатывают выкатку вручную (rollback). Все шаги подробно описаны в [docs/architecture.md](docs/architecture.md#доставка).
+
+Последний запуск deploy-production в GitHub Actions красный. Стенд работал в VK Cloud на бонусные баллы, они закончились во время этого запуска, и выкатка не дошла до кластера. В последнем коммите менялись только документация и мелкие настройки, а вся система до этого прошла полный пайплайн, включая выкатку в production: [запуск deploy-production](https://github.com/alexxkn/credit-scoring-mlops/actions/runs/51810843595).
+
+## Этап 5. Мониторинг
+
+Мониторинг нужен, чтобы узнать о проблеме раньше пользователей и сразу понять, что делать. Prometheus собирает метрики API и кластера, Loki собирает логи подов, а Grafana показывает их на трёх дашбордах: работа API, дрифт и качество модели, логи. На метрики и логи настроены 10 алертов, например на недоступность API, рост ошибок, задержку и дрифт данных. Уведомления приходят в Telegram, и в каждом есть ссылка на раздел [runbook](docs/runbook.md) с порядком действий. Подробнее в [docs/architecture.md](docs/architecture.md#мониторинг).
+
+## Этап 6. Дрифт и управление моделями
+
+Модель со временем устаревает, потому что меняются клиенты. Чтобы это заметить, API записывает каждый запрос вместе с прогнозом в журнал, а настоящий исход приходит позже через POST /feedback. Раз в час drift-monitor с помощью Evidently сравнивает свежие запросы с данными, на которых обучалась текущая модель, и проверяет качество на запросах с известным исходом. Результаты видны на дашборде, а при дрифте срабатывают алерты. Подробнее в [docs/architecture.md](docs/architecture.md#дрифт-и-переобучение).
+
+Новую модель сначала проверяют на части клиентов. API отдаёт 20% клиентов квантованную модель nn-v1-int8, а остальным основную nn-v1, причём один клиент всегда получает одну и ту же модель. drift-monitor считает качество каждой модели отдельно, поэтому модели сравниваются на одном потоке запросов. Тот же сценарий собран и на Seldon Core, где к двум моделям добавлена третья, теневая: она получает копию запросов, но клиентам не отвечает. Подробнее в [docs/architecture.md](docs/architecture.md#обработка-запросов).
+
+Все версии моделей хранятся в S3 и регистрируются в MLflow, а какая из них сейчас работает в production, записано в файле production.json рядом с ними.
+
+## Этап 7. Переобучение и масштабирование
+
+Переобучение запускается в Airflow раз в неделю, а если drift-monitor нашёл дрифт, то раньше, но не чаще раза в сутки. Новая модель обучается на исходных данных вместе с ответами из журнала и выкатывается, только если на одних и тех же данных она лучше текущей. Выкатка идёт через тот же canary, что и выкатка кода, поэтому неудачная модель откатится сама. После успешной выкатки Airflow записывает её версию в production.json.
+
+Под нагрузкой число подов API растёт от 2 до 8, а когда подам не хватает места, кластер добавляет узлы. Повторные запросы с теми же данными отдаются из кеша Redis без расчёта. Географической репликации нет, кластер работает в одной зоне доступности VK Cloud. Поды API распределены по разным узлам, поэтому отказ одного узла сервис не останавливает.
+
+## Развёртывание с нуля
 
 ```bash
-dvc repro
-dvc metrics show
+./infrastructure/scripts/tf.sh production apply      # сеть, кластер, PostgreSQL, бакеты, мониторинг
+./deployment/platform/install.sh                     # Istio, Flagger, gateway, права CI
+AIRFLOW_ADMIN_PASSWORD=... ./deployment/mlops/install.sh   # MLflow, Airflow
 ```
 
-- prepare: проверяет сырые данные набором правил Great Expectations (при нарушении стадия падает), очищает их и делит на train и test 80/20 со стратификацией.
-- train: для пяти алгоритмов подбирает гиперпараметры через RandomizedSearchCV и порог классификации по F1, пишет каждый запуск в MLflow, сохраняет лучшую по ROC-AUC на кросс-валидации модель в models/credit_default_model.pkl и регистрирует её в MLflow как CreditDefaultModel.
+Чтобы CI мог собирать образы и выкатывать их в кластер, в настройках репозитория GitHub заводятся секреты KUBECONFIG_B64, APP_S3_ACCESS_KEY, APP_S3_SECRET_KEY, DVC_AWS_ACCESS_KEY_ID, DVC_AWS_SECRET_ACCESS_KEY и переменная INGRESS_HOST. После этого push в main собирает образы и выкатывает staging, а после подтверждения и production. Seldon ставится после первой выкатки в production: ./deployment/seldon/install.sh.
 
-Параметры разбиения и поиска лежат в params.yaml. На 8 ядрах стадия train идёт около 6 минут.
+Сторонние образы узлы берут из зеркала в GHCR (workflow mirror-images).
 
-Просмотр экспериментов:
+## Демонстрация работы
 
-```bash
-mlflow ui --backend-store-uri sqlite:///mlflow.db
-```
+Логи и вывод команд лежат в reports/demo.
 
-## Тесты и проверки
+- Дрифт (drift-baseline.log, drift-shifted.log): сначала в API отправили обычных клиентов из тестовой выборки, дрифта не было, и качество осталось на уровне теста. Затем отправили клиентов, у которых генератор сдвинул три признака (LIMIT_BAL, PAY_0, BILL_AMT1) и изменил связь признаков с дефолтом. Evidently нашёл именно эти три признака, ROC-AUC упал с 0.77 до 0.56, и в Telegram пришли алерты CreditDataDrift и CreditConceptDrift.
+- A/B (ab-test.txt): из 200 разных клиентов 42 получили nn-v1-int8, остальные nn-v1. ROC-AUC у nn-v1 0.779, у nn-v1-int8 0.777, то есть квантованная модель почти не уступает.
+- Переобучение (retraining.txt): после сдвинутого трафика переобучение запустили вручную. Новая модель на свежих данных оказалась лучше nn-v1 (ROC-AUC 0.764 против 0.730), прошла canary и стала production-моделью.
+- Автономный цикл (auto-retraining.txt): ночью Airflow сам увидел дрифт и запустил переобучение, и новая модель прошла canary и стала production-моделью без участия человека. Логи обоих запусков сняты до перехода canary на шаги по 20% каждые 30 секунд, поэтому в них шаги по 10% раз в минуту.
+- Откат (rollback.txt): canary-release с моделью nn-broken, которая всем клиентам предсказывает дефолт. Уже на первом шаге Flagger увидел, что доля прогнозов дефолта у новой версии 100%, и после двух неудачных проверок вернул весь трафик на прежнюю модель.
+- Seldon (seldon.txt): из 200 запросов 183 обработал main и 17 — challenger, shadow получил все 200.
 
-```bash
-flake8 src tests
-black --check src tests
-python -m src.data.validation data/raw/UCI_Credit_Card.csv
-pytest
-```
+Скриншоты (reports/screenshots):
 
-GitHub Actions (.github/workflows/ci-cd.yml) запускает flake8 и black при каждом push, валидацию и тесты — для pull request в main или вручную через Run workflow на вкладке Actions. Перед проверками CI скачивает исходный файл через dvc update.
+- Grafana, API под итоговым нагрузочным тестом: рост до 2200 запросов/с, 0% 5xx, HPA до 8 подов, задержка падает после добавления узла.
 
-## Docker и API
+  ![Grafana API](reports/screenshots/grafana-api.png)
+- Grafana, дрифт и качество модели за 30 часов: сдвинутый трафик, затем обычный.
 
-```bash
-./scripts/docker_run.sh
-```
+  ![Grafana дрифт](reports/screenshots/grafana-drift.png)
+- Telegram: алерт о дрифте и сообщение о восстановлении со ссылкой на раздел runbook.
 
-Скрипт собирает образ credit-scoring-api с моделью из models/, запускает контейнер на порту 8000 и отправляет тестовый запрос. Перед этим нужно выполнить dvc repro. Для podman: DOCKER=podman ./scripts/docker_run.sh.
+  ![Telegram](reports/screenshots/telegram-alerts.png)
+- Airflow: оба DAG и автономный запуск переобучения.
 
-API принимает признаки клиента после очистки: EDUCATION от 1 до 4, MARRIAGE от 1 до 3, статусы PAY_* от -2 до 9. Новые признаки строит сам Pipeline модели.
+  ![Airflow DAG](reports/screenshots/airflow-dags.png)
+  ![Airflow запуск](reports/screenshots/airflow-run.png)
+- MLflow: запуски переобучения, метрики кандидата и production-модели, три версии CreditScoringNN в реестре.
 
-```bash
-curl -X POST http://127.0.0.1:8000/predict \
-  -H "Content-Type: application/json" \
-  -d '{
-    "LIMIT_BAL": 50000, "SEX": 2, "EDUCATION": 2, "MARRIAGE": 1, "AGE": 30,
-    "PAY_0": 2, "PAY_2": 2, "PAY_3": 0, "PAY_4": 0, "PAY_5": 0, "PAY_6": 0,
-    "BILL_AMT1": 48000, "BILL_AMT2": 47000, "BILL_AMT3": 46000, "BILL_AMT4": 45000, "BILL_AMT5": 44000, "BILL_AMT6": 43000,
-    "PAY_AMT1": 0, "PAY_AMT2": 1500, "PAY_AMT3": 1500, "PAY_AMT4": 1500, "PAY_AMT5": 1500, "PAY_AMT6": 1500
-  }'
-```
-
-Ответ:
-
-```json
-{"default_prediction":1,"default_probability":0.8021588935775353}
-```
-
-default_prediction — класс при подобранном пороге, default_probability — вероятность дефолта. Документация API: http://127.0.0.1:8000/docs.
-
-## Мониторинг дрифта
-
-```bash
-python -m src.monitoring.drift --api-url http://127.0.0.1:8000
-python -m src.monitoring.drift --api-url http://127.0.0.1:8000 --shift
-```
-
-Скрипт берёт 1000 клиентов из тестовой выборки как новые данные, отправляет их в API и считает PSI относительно обучающей выборки: для вероятности дефолта и для LIMIT_BAL, AGE, PAY_0, BILL_AMT1, PAY_AMT1. Флаг --shift искусственно сдвигает данные (лимит ×0.6, просрочка PAY_0 +1, счёт ×1.3), чтобы показать срабатывание. Пороги: PSI меньше 0.1 — нет дрифта, 0.1–0.25 — умеренный, больше 0.25 — значительный. Отчёт сохраняется в reports/drift_report.json.
-
-## Результаты
-
-Данные и валидация (notebooks/EDA_Кочкин.ipynb):
-
-- NaN нет, ID уникален, дефолт у 22.1% клиентов.
-- Коды EDUCATION 0 (не описан) и 5, 6 (unknown) объединены с категорией 4, код MARRIAGE 0 — с категорией 3.
-- Набор правил Great Expectations — 71 проверка: состав и типы столбцов, NaN, уникальность ID, диапазоны LIMIT_BAL, AGE, PAY_*, PAY_AMT*, допустимые коды категорий и целевой переменной.
-- Новые признаки PAY_DELAY_MONTHS и PAY_MAX связаны с дефолтом сильнее исходного PAY_0 (корреляция Спирмена 0.388 и 0.321 против 0.292), группа возраста показывает U-образную зависимость риска от возраста.
-
-Эксперименты (notebooks/Эксперименты_Кочкин.ipynb), 5 запусков в MLflow:
-
-| модель | ROC-AUC CV | ROC-AUC test | precision | recall | F1 |
-|---|---|---|---|---|---|
-| random_forest | 0.7859 | 0.7795 | 0.5295 | 0.5539 | 0.5414 |
-| hist_gradient_boosting | 0.7851 | 0.7795 | 0.5160 | 0.5599 | 0.5370 |
-| gradient_boosting | 0.7842 | 0.7854 | 0.5306 | 0.5622 | 0.5459 |
-| extra_trees | 0.7827 | 0.7752 | 0.5221 | 0.5433 | 0.5325 |
-| logistic_regression | 0.7601 | 0.7471 | 0.4747 | 0.5592 | 0.5135 |
-
-Модель выбирается по ROC-AUC на кросс-валидации, тестовая выборка в выборе не участвует. Лучшая модель — случайный лес. Ансамбли отличаются меньше чем на 0.004, логистическая регрессия отстаёт на 0.026.
-
-![ROC-кривая](reports/roc_curve.png)
-
-![Запуски в MLflow](reports/mlflow_runs.png)
-
-Дрифт на 1000 клиентах из тестовой выборки:
-
-| | без сдвига | с --shift |
-|---|---|---|
-| default_probability | 0.0063 | 0.8137 |
-| LIMIT_BAL | 0.0080 | 0.8009 |
-| AGE | 0.0121 | 0.0121 |
-| PAY_0 | 0.0044 | 1.1553 |
-| BILL_AMT1 | 0.0055 | 0.0461 |
-| PAY_AMT1 | 0.0091 | 0.0091 |
-
-Ограничение: лучшая модель обучена с class_weight=balanced, поэтому её вероятности завышены относительно реальной доли дефолтов (средняя вероятность на новых данных 0.420 при доле дефолтов 0.212). Для ранжирования клиентов и классификации это не мешает. Если PD нужна как калиброванная вероятность, модель нужно дополнительно калибровать.
+  ![MLflow запуски](reports/screenshots/mlflow-runs.png)
+  ![MLflow запуск](reports/screenshots/mlflow-run.png)
+  ![MLflow реестр](reports/screenshots/mlflow-registry.png)

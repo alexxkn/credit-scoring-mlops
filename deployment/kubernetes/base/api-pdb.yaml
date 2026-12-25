@@ -1,0 +1,10 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: credit-scoring-api
+spec:
+  # Пользователей обслуживают поды credit-scoring-api-primary, которые создаёт Flagger
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: credit-scoring-api-primary

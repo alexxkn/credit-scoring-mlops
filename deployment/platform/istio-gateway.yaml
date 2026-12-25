@@ -1,0 +1,17 @@
+service:
+  type: LoadBalancer
+  # HTTPS не используется, поэтому порт 443 балансировщику не нужен
+  ports:
+    - name: status-port
+      port: 15021
+      targetPort: 15021
+    - name: http2
+      port: 80
+      targetPort: 80
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 4
+global:
+  hub: ghcr.io/alexxkn/credit-scoring-mlops/mirror/istio
